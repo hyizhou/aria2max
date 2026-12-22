@@ -117,6 +117,45 @@
                   />
                 </div>
               </div>
+
+              <div class="setting-item">
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <label for="customName" class="setting-label">
+                      {{ isDirTarget ? t('addTask.customDirName') : t('addTask.customFileName') }}
+                    </label>
+                    <span class="setting-key">{{ isDirTarget ? '(dir)' : '(out)' }}</span>
+                    <button
+                      type="button"
+                      class="help-button"
+                      :title="isDirTarget ? t('addTask.customDirNameHelp') : t('addTask.customFileNameHelp')"
+                    >?</button>
+                  </div>
+                  <div class="setting-field">
+                    <input
+                      id="customName"
+                      v-model="customName"
+                      type="text"
+                      class="form-control setting-input"
+                      :class="{ 'is-invalid': customNameInvalidReason }"
+                      :placeholder="isDirTarget ? t('addTask.customDirNamePlaceholder') : t('addTask.customFileNamePlaceholder')"
+                      spellcheck="false"
+                    />
+                    <p v-if="customNameInvalidReason" class="setting-hint error">
+                      <i class="fas fa-exclamation-circle"></i>
+                      {{ t(`addTask.customNameErrors.${customNameInvalidReason}`) }}
+                    </p>
+                    <p v-else-if="dirTargetReason === 'multipleUris'" class="setting-hint info">
+                      <i class="fas fa-info-circle"></i>
+                      {{ t('addTask.customDirNameHintMultiple', { count: urlList.length }) }}
+                    </p>
+                    <p v-else-if="dirTargetReason === 'bitTorrent'" class="setting-hint info">
+                      <i class="fas fa-info-circle"></i>
+                      {{ t('addTask.customDirNameHintBt') }}
+                    </p>
+                  </div>
+                </div>
+              </div>
               
               <div class="setting-item">
                 <div class="setting-row">
@@ -432,12 +471,20 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useTaskStore } from '@/store'
 import { useConfigStore } from '@/store'
 import { extractErrorMessage } from '@shared/utils/error'
+import { getFileNameInvalidReason } from '@shared/utils/fileName'
+import {
+  parseUriList,
+  getOutOptionIgnoreReason,
+  getCustomNameTarget,
+  applyCustomName,
+  type CustomNameTarget
+} from '@shared/utils/taskOptions'
 
 const { t } = useI18n()
 const router = useRouter()
@@ -457,6 +504,12 @@ const filterOptions = reactive({
 
 // URL输入（支持多行）
 const urls = ref('')
+
+// 解析后的链接列表（去首尾空白、忽略空行）
+const urlList = computed(() => parseUriList(urls.value))
+
+// 自定义名称：单个普通链接时作为文件名（out），其余场景作为目录名（dir 的子目录）
+const customName = ref('')
 
 // 任务数据
 const taskData = reactive({
@@ -480,6 +533,19 @@ const taskData = reactive({
   }
 })
 
+// 名称的应用目标随链接变化：文件名 ↔ 目录名
+const customNameTarget = computed<CustomNameTarget>(() => getCustomNameTarget(urlList.value))
+const isDirTarget = computed(() => customNameTarget.value === 'directory')
+
+// 目录名场景下，说明为什么不能改文件名（多链接 / 磁力链接）
+const dirTargetReason = computed(() => getOutOptionIgnoreReason(urlList.value))
+
+// 名称合法性（空白视为未填写）；非法时阻止提交
+const customNameInvalidReason = computed(() => {
+  const name = customName.value.trim()
+  return name === '' ? null : getFileNameInvalidReason(name)
+})
+
 // 默认下载目录
 const defaultDownloadDir = ref('')
 
@@ -494,15 +560,39 @@ const goBack = () => {
   router.back()
 }
 
+// 名称非法时弹出提示并返回 true（用于阻止提交）
+const blockIfNameInvalid = (): boolean => {
+  if (!customNameInvalidReason.value) return false
+  alert(t(`addTask.customNameErrors.${customNameInvalidReason.value}`))
+  return true
+}
+
+// 过滤空值选项，并按目标写入自定义名称
+const buildSubmitOptions = (target: CustomNameTarget): Record<string, string | number> => {
+  const options: Record<string, string | number> = {}
+  Object.keys(taskData.options).forEach(key => {
+    const value = (taskData.options as any)[key]
+    if (value !== '' && value !== undefined && value !== null) {
+      (options as any)[key] = value
+    }
+  })
+  return applyCustomName(options, customName.value, target, defaultDownloadDir.value)
+}
+
 // 处理种子文件上传
 const handleTorrentUpload = async (event: any) => {
   const file = event.target.files[0]
   if (!file) return
   
+  // 种子的文件名由元数据决定，自定义名称只能作为目录名
+  if (blockIfNameInvalid()) {
+    event.target.value = ''
+    return
+  }
+  
   try {
     addingTask.value = true
-    // 调用任务存储的添加种子文件方法
-    await taskStore.addTorrentFile(file, taskData.options)
+    await taskStore.addTorrentFile(file, buildSubmitOptions('directory'))
     alert(t('addTask.torrentAdded'))
     router.push('/tasks')
   } catch (error: any) {
@@ -521,10 +611,14 @@ const handleMetalinkUpload = async (event: any) => {
   const file = event.target.files[0]
   if (!file) return
   
+  if (blockIfNameInvalid()) {
+    event.target.value = ''
+    return
+  }
+  
   try {
     addingTask.value = true
-    // 调用任务存储的添加Metalink文件方法
-    await taskStore.addMetalinkFile(file, taskData.options)
+    await taskStore.addMetalinkFile(file, buildSubmitOptions('directory'))
     alert(t('addTask.metalinkAdded'))
     router.push('/tasks')
   } catch (error: any) {
@@ -545,35 +639,25 @@ const addTask = async () => {
     return
   }
   
+  // 自定义名称非法时阻止提交（后端同样会拒绝）
+  if (blockIfNameInvalid()) return
+  
   addingTask.value = true
   
   try {
-    // 将多行URL分割成数组
-    const urlList = urls.value.split('\n').filter(url => url.trim() !== '')
+    const finalOptions = buildSubmitOptions(customNameTarget.value)
     
-    // 过滤掉空值选项
-    const options: any = {}
-    Object.keys(taskData.options).forEach(key => {
-      const value = (taskData.options as any)[key]
-      if (value !== '' && value !== undefined && value !== null) {
-        (options as any)[key] = value
-      }
-    })
-    
-    // 如果只有一个URL，使用原来的添加任务方法
-    if (urlList.length === 1) {
-      await taskStore.addTask(urlList[0], options)
+    if (urlList.value.length === 1) {
+      await taskStore.addTask(urlList.value[0], finalOptions)
     } else {
-      // 如果有多个URL，批量添加任务
-      for (const url of urlList) {
-        if (url.trim()) {
-          await taskStore.addTask(url.trim(), options)
-        }
+      // 多个URL，批量添加任务
+      for (const url of urlList.value) {
+        await taskStore.addTask(url, finalOptions)
       }
     }
     
     // 显示成功消息并返回任务列表
-    alert(t('addTask.tasksAdded', { count: urlList.length }))
+    alert(t('addTask.tasksAdded', { count: urlList.value.length }))
     router.push('/tasks')
   } catch (error: any) {
     console.error('Failed to add task:', error)
@@ -893,6 +977,43 @@ const addTask = async () => {
 
 .setting-input {
   width: 100%;
+}
+
+/* 带提示文字的设置项输入区域 */
+.setting-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.form-control.is-invalid {
+  border-color: #c62828;
+}
+
+.form-control.is-invalid:focus {
+  border-color: #c62828;
+  box-shadow: 0 0 0 2px rgba(198, 40, 40, 0.2);
+}
+
+.setting-hint {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.4rem;
+}
+
+.setting-hint i {
+  margin-top: 0.15rem;
+}
+
+.setting-hint.info {
+  color: #1565c0;
+}
+
+.setting-hint.error {
+  color: #c62828;
 }
 
 .help-button {
@@ -1286,6 +1407,23 @@ const addTask = async () => {
 
 .dark-theme .setting-info .help-button:hover {
   background-color: #666666;
+}
+
+.dark-theme .setting-hint.info {
+  color: #90caf9;
+}
+
+.dark-theme .setting-hint.error {
+  color: #ef9a9a;
+}
+
+.dark-theme .form-control.is-invalid {
+  border-color: #ef9a9a;
+}
+
+.dark-theme .form-control.is-invalid:focus {
+  border-color: #ef9a9a;
+  box-shadow: 0 0 0 2px rgba(239, 154, 154, 0.25);
 }
 
 .dark-theme .form-actions {

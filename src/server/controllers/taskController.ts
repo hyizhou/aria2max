@@ -4,6 +4,7 @@ import aria2Client from '../config/aria2'
 import fileService from '../services/fileService'
 import taskMetaService from '../services/taskMetaService'
 import type { Aria2Task, Aria2TaskDetail, TaskListResponse, AddTaskResponse } from '../../shared/types'
+import { getFileNameInvalidReason } from '../../shared/utils/fileName'
 
 interface TaskController {
   getTasks(req: Request, res: Response): Promise<void>
@@ -51,7 +52,7 @@ class TaskControllerImpl implements TaskController {
 
   // 添加下载任务
   async addTask(req: Request, res: Response): Promise<void> {
-    const { uri, options } = req.body
+    const { uri, options = {} } = req.body
 
     if (!uri) {
       res.status(400).json({
@@ -61,6 +62,23 @@ class TaskControllerImpl implements TaskController {
         }
       })
       return
+    }
+
+    // 自定义文件名（out）始终相对 dir，必须是纯文件名：拒绝路径分隔符、控制字符等，
+    // 避免绕过前端直接调 API 写入下载目录之外（空白字符串视为未设置）
+    const out = options.out
+    if (out !== undefined && out !== null && out !== '') {
+      if (typeof out !== 'string' || getFileNameInvalidReason(out)) {
+        res.status(400).json({
+          error: {
+            code: 400,
+            message: 'Invalid "out" option: file name must not contain path separators, control characters, or be . / ..'
+          }
+        })
+        return
+      }
+      // 去除首尾空白，避免产生带空格的文件名
+      options.out = out.trim()
     }
 
     const gid = await aria2Client.addTask(uri, options)
